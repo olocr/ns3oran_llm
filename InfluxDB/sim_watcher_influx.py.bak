@@ -1,0 +1,407 @@
+import csv
+import os
+import re
+from typing import Dict, List, Set, Tuple
+from watchdog.events import PatternMatchingEventHandler
+from watchdog.observers import Observer
+import threading
+import time
+from influxdb import InfluxDBClient
+import sqlite3
+import json
+
+# ========== 전역 변수 ==========
+CURRENT_EPISODE_ID = 0  # DRL Agent가 업데이트할 에피소드 번호
+START_UNIX_TIME = time.time()  # 스크립트 시작 시점의 현실 시간 (ue_position 시간 동기화용)
+
+def init_sqlite_db(db_name="rl_state.db"):
+    """
+    강화학습 에이전트를 위한 SQLite DB 및 테이블을 초기화하는 함수.
+    스크립트가 켜질 때 딱 한번 실행.
+    """
+    conn = sqlite3.connect(db_name)
+    cursor = conn.cursor()
+
+    tables = [
+        "lte_cu_cp", "gnb_cu_cp",
+        "lte_cu_up", "gnb_cu_up",
+        "du", "bsState"
+    ]
+
+    for table in tables:
+        cursor.execute(f'''
+            CREATE TABLE IF NOT EXISTS {table} (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                episode_id INTEGER DEFAULT 0,
+                timestamp INTEGER NOT NULL,
+                ue_id INTEGER,
+                cell_id INTEGER NOT NULL,
+                metrics TEXT NOT NULL
+            )
+        ''')
+        
+        cursor.execute(f'''
+            CREATE INDEX IF NOT EXISTS idx_{table}_episode_time 
+            ON {table}(episode_id, timestamp)
+        ''')
+        cursor.execute(f'''
+            CREATE INDEX IF NOT EXISTS idx_{table}_ue 
+            ON {table}(episode_id, ue_id, timestamp)
+        ''')
+    
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS ue_positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            episode_id INTEGER DEFAULT 0,
+            timestamp INTEGER NOT NULL,
+            ue_id INTEGER NOT NULL,
+            x REAL NOT NULL,
+            y REAL NOT NULL
+        )
+    ''')
+    cursor.execute('''
+        CREATE INDEX IF NOT EXISTS idx_ue_positions_episode_time 
+        ON ue_positions(episode_id, timestamp)
+    ''')
+    
+    conn.commit()
+    conn.close()
+    print(f"✓ SQLite DB ({db_name}) 및 테이블 초기화 완료")
+
+init_sqlite_db()
+
+home_dir = os.path.expanduser("~")
+lock = threading.Lock()
+
+# ========= measurement 매핑 =========
+METRIC_MAPPING = {
+    'RRC.ConnMean': 'rrc_connection_time',
+    'numActiveUes': 'active_ue_count',
+    'sameCellSinr': 'sinr_serving',
+    'sameCellSinr3gppencoded': 'sinr_serving_3gpp',
+    'L3 serving SINR': 'sinr_serving_l3',
+    'L3 serving SINR 3gpp': 'sinr_serving_l3_3gpp',
+    'L3 neigh SINR': 'sinr_neighbor_l3',
+    'L3 neigh SINR 3gpp': 'sinr_neighbor_l3_3gpp',
+    'DRB.EstabSucc.5QI.UEID': 'drb_established_count',
+    'DRB.RelActNbr.5QI.UEID': 'drb_released_count',
+    'DRB.PdcpSduDelayDl': 'pdcp_delay_downlink',
+    'txPdcpPduLteRlc': 'pdcp_tx_count',
+    'rxPdcpPduLteRlc': 'pdcp_rx_count',
+    'eNB id': 'enb_id',
+    'L3 serving Id': 'serving_cell_id',
+    'L3 neigh Id': 'neighbor_cell_id',
+}
+
+class ImprovedSimWatcher(PatternMatchingEventHandler):
+    patterns = ['cu-up-cell-*.txt', 'cu-cp-cell-*.txt', 'du-cell-*.txt', 'ue_positions.txt', 'bsState.txt']
+    kpm_map: Dict[Tuple[int, int, int], List] = {}
+    consumed_keys: Set[Tuple[int, int, int]]
+    
+    influx_host = "localhost"
+    influx_port = 8086
+    influx_user = 'admin'
+    influx_password = 'admin'
+    db_name = 'influx'
+    
+    client = InfluxDBClient(
+        host=influx_host,
+        port=influx_port,
+        username=influx_user,
+        password=influx_password,
+        database=db_name
+    )
+    
+    client.create_database(db_name)
+
+    def __init__(self, directory):
+        PatternMatchingEventHandler.__init__(
+            self, patterns=self.patterns, ignore_patterns=[], ignore_directories=True, case_sensitive=False
+        )
+        self.directory = directory
+        self.consumed_keys = set()
+        print("✓ Watchdog 시작...")
+
+    def _parse_metric_name(self, field_name: str) -> Tuple[str, str]:
+        clean_name = re.sub(r'\([^)]*\)', '', field_name).strip()
+        for old_name, new_name in METRIC_MAPPING.items():
+            if old_name in field_name:
+                return new_name, self._get_metric_type(new_name)
+        metric_name = clean_name.lower().replace(' ', '_').replace('.', '_')
+        return metric_name, self._get_metric_type(metric_name)
+    
+    def _get_metric_type(self, metric_name: str) -> str:
+        if 'sinr' in metric_name: return 'radio_quality'
+        elif 'delay' in metric_name or 'latency' in metric_name: return 'latency'
+        elif 'drb' in metric_name: return 'bearer'
+        elif 'rrc' in metric_name: return 'connection'
+        elif 'pdcp' in metric_name: return 'throughput'
+        elif 'count' in metric_name or 'ue' in metric_name: return 'statistics'
+        else: return 'other'
+
+    def _determine_layer(self, file_type: int) -> str:
+        layer_map = {0: 'cu_up', 1: 'cu_cp', 2: 'du', 3: 'cu_up', 4: 'cu_cp'}
+        return layer_map.get(file_type, 'unknown')
+    
+    def _route_to_sqlite(self, file_type: int, cell_id: str) -> str:
+        is_lte = (int(cell_id) == 1)
+        if file_type in [0, 3]: return "lte_cu_up" if is_lte else "gnb_cu_up"
+        elif file_type in [1, 4]: return "lte_cu_cp" if is_lte else "gnb_cu_cp"
+        elif file_type == 2: return "du"
+        return None
+
+    def on_modified(self, event):
+        super().on_modified(event)
+        
+        lock.acquire()
+        try:
+            with open(event.src_path, 'r') as file:
+                filename = os.path.basename(file.name)
+                
+                if filename == 'ue_positions.txt':
+                    reader = csv.DictReader(file)
+                    self._save_ue_positions(reader)
+                    return
+                
+                if filename == 'bsState.txt':
+                    reader = csv.DictReader(file)
+                    self._save_bs_state(reader)
+                    return
+                
+                reader = csv.DictReader(file)
+                sqlite_batches = { "lte_cu_cp": [], "gnb_cu_cp": [], "lte_cu_up": [], "gnb_cu_up": [], "du": [] }
+
+                for row in reader:
+                    timestamp = float(row['timestamp'])
+                    ue_imsi = int(row['ueImsiComplete'])
+                    cell_id = filename.split('-')[-1].replace('.txt', '')
+                    file_type = self._get_file_type(filename)
+                    layer = self._determine_layer(file_type)
+                    key = (timestamp, ue_imsi, file_type)
+                    
+                    if key in self.consumed_keys:
+                        continue
+                    
+                    points = []
+                    current_neighbor_cell = None
+                    
+                    for column_name in reader.fieldnames:
+                        if row[column_name] == '': continue
+                        
+                        value = float(row[column_name])
+                        metric_name, metric_type = self._parse_metric_name(column_name)
+                        
+                        if 'pdcp_delay' in metric_name or 'PdcpSduDelayDl' in column_name:
+                            value = value * 0.1
+                        
+                        if 'neighbor_cell_id' in metric_name or 'L3 neigh Id' in column_name:
+                            current_neighbor_cell = str(int(value))
+                        
+                        point = self._create_improved_point(
+                            metric_name=metric_name,
+                            metric_type=metric_type,
+                            value=value,
+                            timestamp=timestamp,
+                            ue_id=str(ue_imsi),
+                            cell_id=cell_id,
+                            neighbor_cell_id=current_neighbor_cell if 'neighbor' in metric_name else None,
+                            layer=layer,
+                            # ★ 패치: SINR, Sinr가 이름에 있으면 UE 개별 데이터로 인식하게 강제
+                            is_cell_metric=('UEID' not in column_name and 'L3' not in column_name and 'Sinr' not in column_name and 'SINR' not in column_name)
+                        )
+                        points.append(point)
+                    
+                    target_table = self._route_to_sqlite(file_type, cell_id)
+                    if target_table:
+                        timestamp_ns = int(timestamp * 1000000)  # ★ 패치: ms -> ns 변환 스케일 고침
+                        metrics_json = json.dumps(row)
+                        sqlite_batches[target_table].append((
+                            CURRENT_EPISODE_ID, timestamp_ns, ue_imsi, int(cell_id), metrics_json
+                        ))
+
+                    if points:
+                        self.client.write_points(points, time_precision='n')
+                        self.consumed_keys.add(key)
+                        print(f"✓ {len(points)}개 메트릭 저장 (UE:{ue_imsi}, Cell:{cell_id}, Layer:{layer})")
+                
+                conn = sqlite3.connect("rl_state.db")
+                cursor = conn.cursor()
+                for table_name, data_list in sqlite_batches.items():
+                    if data_list:
+                        cursor.executemany(f'''
+                            INSERT INTO {table_name} (episode_id, timestamp, ue_id, cell_id, metrics)
+                            VALUES (?, ?, ?, ?, ?)
+                        ''', data_list)
+                conn.commit()
+                conn.close()
+
+        finally:
+            lock.release()
+
+    def _create_improved_point(self, metric_name, metric_type, value, timestamp, ue_id=None, cell_id=None, neighbor_cell_id=None, layer=None, is_cell_metric=False):
+        tags = {'metric_type': metric_type}
+        if is_cell_metric:
+            tags['cell_id'] = cell_id
+            tags['scope'] = 'cell'
+        else:
+            tags['ue_id'] = ue_id
+            tags['cell_id'] = cell_id
+            tags['scope'] = 'ue'
+            if layer: tags['layer'] = layer
+        if neighbor_cell_id: tags['neighbor_cell_id'] = neighbor_cell_id
+        
+        return {
+            "measurement": metric_name,
+            "tags": tags,
+            "time": int(timestamp * 1000000),  # ★ 패치: ms -> ns 변환 스케일 고침
+            "fields": {"value": value}
+        }
+
+    def _save_ue_positions(self, reader: csv.DictReader):
+        influx_points = []
+        sqlite_batch = []
+        
+        for row in reader:
+            if not row.get('timestamp') or not row.get('ueImsiComplete'):
+                continue
+            try:
+                sim_ts = float(row['timestamp']) 
+                # ★ 패치: NS-3의 가상 시간(0.1s, 0.2s...)에 실제 현실 세계 시간을 더해서 2026년으로 맞춤
+                real_ts = START_UNIX_TIME + sim_ts
+                ts_ns = int(real_ts * 1e9)
+                
+                ue = int(row['ueImsiComplete'])
+                x = float(row['position_x'])
+                y = float(row['position_y'])
+                
+                influx_points.append({
+                    "measurement": "ue_position",
+                    "tags": {"ue_id": str(ue), "metric_type": "location"},
+                    "time": ts_ns,
+                    "fields": {"x": x, "y": y}
+                })
+                sqlite_batch.append((CURRENT_EPISODE_ID, ts_ns, ue, x, y))
+            except Exception as e:
+                continue
+        
+        if influx_points:
+            self.client.write_points(influx_points, time_precision='n')
+            print(f"✓ {len(influx_points)}개 UE 위치 저장 (InfluxDB)")
+        
+        if sqlite_batch:
+            conn = sqlite3.connect("rl_state.db")
+            cursor = conn.cursor()
+            cursor.executemany('''
+                INSERT INTO ue_positions (episode_id, timestamp, ue_id, x, y)
+                VALUES (?, ?, ?, ?, ?)
+            ''', sqlite_batch)
+            conn.commit()
+            conn.close()
+
+    def _save_bs_state(self, reader: csv.DictReader):
+        influx_points = []
+        sqlite_batch = []
+        for row in reader:
+            try:
+                timestamp = float(row['timestamp'])
+                timestamp_ns = int(timestamp * 1000000)  # ★ 패치: ms -> ns 변환 스케일 고침
+                cell_id = int(row.get('cellId', row.get('cell_id', 0)))
+                is_active = int(row.get('isActive', row.get('is_active', 0)))
+                
+                influx_points.append({
+                    "measurement": "bs_state",
+                    "tags": {"cell_id": str(cell_id), "metric_type": "control"},
+                    "time": timestamp_ns,
+                    "fields": {"is_active": is_active}
+                })
+                
+                metrics_json = json.dumps({'isActive': is_active})
+                sqlite_batch.append((CURRENT_EPISODE_ID, timestamp_ns, None, cell_id, metrics_json))
+            except Exception as e:
+                continue
+        
+        if influx_points:
+            self.client.write_points(influx_points, time_precision='n')
+        
+        if sqlite_batch:
+            conn = sqlite3.connect("rl_state.db")
+            cursor = conn.cursor()
+            cursor.executemany('''
+                INSERT INTO bsState (episode_id, timestamp, ue_id, cell_id, metrics)
+                VALUES (?, ?, ?, ?, ?)
+            ''', sqlite_batch)
+            conn.commit()
+            conn.close()
+
+    def _get_file_type(self, filename: str) -> int:
+        if re.search(r'cu-up-cell-[2-5]\.txt', filename): return 0
+        elif re.search(r'cu-cp-cell-[2-5]\.txt', filename): return 1
+        elif re.search(r'du-cell-[2-5]\.txt', filename): return 2
+        elif re.search(r'cu-up-cell-1\.txt', filename): return 3
+        elif re.search(r'cu-cp-cell-1\.txt', filename): return 4
+        return -1
+
+
+def reset_episode(episode_id: int, db_name="rl_state.db"):
+    global CURRENT_EPISODE_ID
+    CURRENT_EPISODE_ID = episode_id
+    conn = sqlite3.connect(db_name)
+    cursor = conn.cursor()
+    tables = ["lte_cu_cp", "gnb_cu_cp", "lte_cu_up", "gnb_cu_up", "du", "bsState", "ue_positions"]
+    for table in tables:
+        cursor.execute(f"DELETE FROM {table} WHERE episode_id < ?", (episode_id,))
+    conn.commit()
+    conn.close()
+    print(f"✓ 에피소드 {episode_id} 시작 (이전 데이터 정리 완료)")
+
+def query_state_for_drl(episode_id: int, timestamp_ns: int, db_name="rl_state.db"):
+    conn = sqlite3.connect(db_name)
+    cursor = conn.cursor()
+    cursor.execute('''
+        SELECT ue_id, cell_id, metrics
+        FROM lte_cu_up
+        WHERE episode_id = ? AND timestamp <= ?
+        ORDER BY timestamp DESC
+        LIMIT 10
+    ''', (episode_id, timestamp_ns))
+    results = []
+    for row in cursor.fetchall():
+        ue_id, cell_id, metrics_str = row
+        metrics = json.loads(metrics_str)
+        results.append({
+            'ue_id': ue_id,
+            'cell_id': cell_id,
+            'throughput': float(metrics.get('DRB.PdcpSduBitRateDl.UEID(pdcpThroughput)', 0)),
+            'latency': float(metrics.get('DRB.PdcpSduDelayDl.UEID(pdcpLatency)', 0))
+        })
+    conn.close()
+    return results
+
+if __name__ == "__main__":
+    directory = os.path.join(home_dir, "nsoran_LLM_mon_ns3")
+    
+    try:
+        print("InfluxDB 연결 확인 중...")
+        ImprovedSimWatcher.client.ping()
+        print("✓ InfluxDB 연결 성공")
+    except Exception as e:
+        print(f"⚠ InfluxDB 연결 실패: {e}")
+        print("Docker의 InfluxDB 컨테이너가 실행 중인지 확인하세요.")
+
+    event_handler = ImprovedSimWatcher(directory)
+    observer = Observer()
+    observer.schedule(event_handler, directory, recursive=False)
+    observer.start()
+    
+    print("\n" + "="*60)
+    print("듀얼 DB 데이터 저장 시작 (InfluxDB + SQLite)")
+    print(f"InfluxDB: {ImprovedSimWatcher.db_name}")
+    print(f"SQLite: rl_state.db (에피소드: {CURRENT_EPISODE_ID})")
+    print("="*60 + "\n")
+
+    try:
+        while True: time.sleep(1)
+    except KeyboardInterrupt:
+        observer.stop()
+        print("\n✓ 시스템 종료")
+    observer.join()

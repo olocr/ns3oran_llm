@@ -1,0 +1,24 @@
+# 환경변수/시크릿
+.env
+*.env
+configuration.env
+
+# NS-3 빌드
+build/
+cmake-cache/
+*.o
+*.a
+*.so
+*.gch
+CMakeFiles/
+
+# Python
+*.pyc
+__pycache__/
+
+# DB / 로그
+*.db
+*.log
+
+# 시뮬레이션 결과 txt (대용량)
+*.txt
